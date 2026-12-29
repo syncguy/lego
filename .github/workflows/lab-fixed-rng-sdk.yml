@@ -1,0 +1,138 @@
+name: Laboratory lego with fixed RNG ABI SDK (not production qualified)
+on:
+  push:
+    branches: [win2008r2]
+    paths: ['.github/workflows/lab-fixed-rng-sdk.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+jobs:
+  lab:
+    if: github.repository == 'syncguy/lego' && github.ref == 'refs/heads/win2008r2'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact cross-repository internal artifact through GitHub Actions authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'lego-fixed-rng-lab'
+          New-Item -ItemType Directory -Path "$work/reports" -Force | Out-Null
+          $uri='https://api.github.com/repos/syncguy/go-legacy-winxp/actions/artifacts/18171692250'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+            $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+            if ($meta.id -ne 18171692250 -or $meta.workflow_run.id -ne 52586120779 -or $meta.workflow_run.head_sha -cne '81a450065cee6ad23d4da4ab92b58b16456f9bf2' -or $meta.expired -or $meta.digest -cne 'sha256:89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Artifact identity mismatch' }
+            $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/artifact-metadata.json"
+            # PowerShell strips Authorization across the GitHub storage redirect by default.
+            Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/sdk-artifact.zip" -MaximumRedirection 5
+          } catch {
+            $status=$_.Exception.Response.StatusCode
+            "Cross-repository artifact access failed; HTTP status=$status; exception=$($_.Exception.GetType().Name)" | Set-Content "$work/reports/artifact-access.txt"
+            Get-Content "$work/reports/artifact-access.txt"
+            throw 'Cannot retrieve pinned internal artifact with this job token. No fallback or release is permitted.'
+          }
+          if ((Get-FileHash "$work/sdk-artifact.zip" -Algorithm SHA256).Hash -ne '89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Outer artifact SHA256 mismatch' }
+          Expand-Archive "$work/sdk-artifact.zip" "$work/sdk-artifact"
+          $inner="$work/sdk-artifact/go-legacy-win7-rng-abi.windows_amd64.zip"
+          if ((Get-FileHash $inner -Algorithm SHA256).Hash -ne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9') { throw 'Inner SDK SHA256 mismatch' }
+          $id=Get-Content "$work/sdk-artifact/candidate-identity.json" -Raw | ConvertFrom-Json
+          $proof=Get-Content "$work/sdk-artifact/archive-repair.json" -Raw | ConvertFrom-Json
+          if ($id.source -cne '047f46270eae4fcb27368ec9e45466c5f1045910' -or $id.src_tree -cne '13d8d9905acc485962964bbc2d66b11a50f8d017' -or $id.status -cne 'NOT_QUALIFIED' -or $id.sdk_zip_sha256 -cne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9' -or $proof.unchanged_entries -ne 15707 -or $proof.crc -cne 'PASS') { throw 'SDK identity or repair proof mismatch' }
+          $id | ConvertTo-Json | Set-Content "$work/reports/sdk-identity.json"
+          $proof | ConvertTo-Json | Set-Content "$work/reports/sdk-repair.json"
+          & python -m zipfile -t $inner
+          if ($LASTEXITCODE -ne 0) { throw 'SDK CRC check failed' }
+          Expand-Archive $inner "$work/sdk"
+          $root=Join-Path $work 'sdk/go-legacy-win7'
+          $go=Join-Path $root 'bin/go.exe'
+          if ((Get-FileHash $go -Algorithm SHA256).Hash -ne '0da28031383aa185b98abd4c221393a50268a16a861dc70e94c96e2b07ada023' -or (Get-FileHash "$root/go.env" -Algorithm SHA256).Hash -ne '98fcab78e155e9fa0c36b18874add30724d04c2452078117c78618107ebfbc9e' -or (Get-FileHash "$root/src/internal/syscall/windows/zsyscall_windows.go" -Algorithm SHA256).Hash -ne 'c0dd3c4eafaa31ded911e39793731179b888f2a106df618cb2fe266de6a40947') { throw 'Extracted SDK files mismatch' }
+          $env:GOROOT=$root
+          Remove-Item Env:GOPROXY,Env:GOSUMDB -ErrorAction SilentlyContinue
+          $defaults=(& $go env -json GOVERSION GOROOT GOTOOLCHAIN CGO_ENABLED GOOS GOARCH GOPROXY GOSUMDB GOEXE) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $defaults.GOVERSION -cne 'go1.27.5' -or $defaults.GOROOT -ne $root -or $defaults.GOTOOLCHAIN -cne 'local' -or $defaults.CGO_ENABLED -cne '0' -or $defaults.GOOS -cne 'windows' -or $defaults.GOARCH -cne 'amd64' -or $defaults.GOPROXY -cne 'https://proxy.golang.org,direct' -or $defaults.GOSUMDB -cne 'sum.golang.org' -or $defaults.GOEXE -cne '.exe') { throw 'Wrong extracted SDK environment' }
+          $defaults | ConvertTo-Json | Tee-Object "$work/reports/sdk-env.json"
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build and verify only ACME-DNS laboratory package
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'lego-fixed-rng-lab'
+          $reports=Join-Path $work 'reports'
+          function Assert-CleanCheckout {
+            if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
+            $changed=@(git diff --name-only 912986e0ca4b84fb489705ec9fc35a7a3db1c9c7 HEAD)
+            if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/lab-fixed-rng-sdk.yml') { throw 'Unexpected changes since vetted source' }
+            $product=@(git diff --name-only a214d7051c942480c72888721a294ac05fd49c69 HEAD -- . ':(exclude).github/**')
+            if ($product.Count) { throw 'Product differs from build #1' }
+          }
+          Assert-CleanCheckout
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go) { throw 'Wrong go.exe on PATH' }
+          $dce=Select-String -Path Makefile -Pattern '^DCE_BUILD_TAGS := ([a-z0-9_,]+)$'
+          if (@($dce).Count -ne 1) { throw 'Unexpected Makefile DCE tags' }
+          $tags="$($dce.Matches[0].Groups[1].Value),lego_dnslight,lego_dns_acmedns"
+          $dir=(New-Item -ItemType Directory -Path "$work/acmedns" -Force).FullName
+          $exe=Join-Path $dir 'lego.exe'
+          $flags=@('-mod=readonly','-buildvcs=true','-trimpath',"-tags=$tags","-ldflags=-s -w -X main.version=$env:GITHUB_SHA")
+          @("source=$env:GITHUB_SHA","baseline=a214d7051c942480c72888721a294ac05fd49c69","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","flags=$flags") | Set-Content "$reports/build.txt"
+          & $go build @flags -o $exe .
+          & $go version -m $exe | Tee-Object "$reports/acmedns-modules.txt"
+          & $go run -mod=readonly -trimpath "-tags=$tags" ./.github/scripts/check-lego.go acmedns $tags $work
+          & $exe --version | Tee-Object "$reports/version.txt"
+          $help=& $exe run --help
+          $help | Set-Content "$reports/run-help.txt"
+          $all=$help -join "\n"
+          $expected='EC256, EC384, RSA2048, RSA3072, RSA4096, RSA8192, MLDSA44, MLDSA65, MLDSA87'
+          if (-not $all.Contains($expected) -or $all -notmatch '--profile' -or $all -notmatch 'default: "EC384"' -or $all -notmatch 'LEGO_KEY_TYPE' -or $all -notmatch 'LEGO_PROFILE') { throw 'Nine key types or profile regression' }
+          & $exe dnshelp | Set-Content "$reports/dnshelp.txt"
+          & $exe dnshelp -c acmedns | Set-Content "$reports/acmedns-help.txt"
+          if (Test-Path "$dir/unused.json") { throw 'Unexpected account file created' }
+          foreach ($item in @(@($go,'sdk-go'),@($exe,'lego'))) {
+            $raw=[IO.File]::ReadAllBytes($item[0])
+            $pe=[BitConverter]::ToInt32($raw,0x3c)
+            if ([BitConverter]::ToUInt32($raw,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($raw,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($raw,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($raw,$pe+64) -ne 6 -or [BitConverter]::ToUInt16($raw,$pe+66) -ne 1 -or [BitConverter]::ToUInt16($raw,$pe+72) -ne 6 -or [BitConverter]::ToUInt16($raw,$pe+74) -ne 1) { throw "Unexpected PE x64/6.1 header: $($item[1])" }
+            "$($item[1]) PE32+ AMD64 OS=6.1 subsystem=6.1 SHA256=$((Get-FileHash $item[0] -Algorithm SHA256).Hash)" | Tee-Object -Append "$reports/pe.txt"
+          }
+          $imports=@(Get-Content "$reports/acmedns-imports.txt")
+          if ($imports.Count -ne 50 -or @($imports | Where-Object { $_ -notmatch '(?i):kernel32\.dll$' }).Count -or @($imports | Where-Object { $_ -match '(?i)ProcessPrng|bcryptprimitives' }).Count) { throw 'Static import profile changed from accepted baseline' }
+          $zip=Get-Item "$work/lego-windows-amd64-acmedns-*.zip"
+          $lab=Join-Path $work "lego-windows-amd64-acmedns-fixed-rng-LAB-NOT-PRODUCTION-$($env:GITHUB_SHA.Substring(0,12)).zip"
+          Move-Item $zip.FullName $lab
+          & python -m zipfile -t $lab
+          (Get-FileHash $lab -Algorithm SHA256) | Format-List | Out-File "$reports/lab-zip-sha256.txt"
+          Assert-CleanCheckout
+          Get-Content "$reports/acmedns-summary.txt" >> $env:GITHUB_STEP_SUMMARY
+          'LAB only. Full SDK NOT_QUALIFIED; NT6.1 runtime, key generation and ACME NOT TESTED.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload laboratory ZIP only after checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/lego-fixed-rng-lab/lego-windows-amd64-acmedns-fixed-rng-LAB-NOT-PRODUCTION-*.zip
+          archive: false
+          if-no-files-found: error
+      - name: Upload evidence, including any authorization blocker
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lego-fixed-rng-lab-evidence
+          path: ${{ runner.temp }}/lego-fixed-rng-lab/reports/
+          if-no-files-found: warn
