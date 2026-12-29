@@ -1,9 +1,10 @@
 // Copied into the temporary GOROOT as *_test.go only by laboratory CI.
 // Exercise the actual generated wrapper with a synthetic DLL return value.
-package windows
+package windows_test
 
 import (
     "bytes"
+    "internal/syscall/windows"
     "os"
     "syscall"
     "testing"
@@ -20,8 +21,6 @@ func TestLegoRNGABI(t *testing.T) {
         t.Fatal("missing synthetic shim path")
     }
     dll := syscall.NewLazyDLL(dllPath)
-    original := procSystemFunction036
-    defer func() { procSystemFunction036 = original }()
     for _, tc := range []struct {
         name string
         raw uintptr
@@ -49,9 +48,10 @@ func TestLegoRNGABI(t *testing.T) {
             if !bytes.Equal(rawBuf, bytes.Repeat([]byte{expectedByte}, len(rawBuf))) {
                 t.Fatal("raw shim writes differ from control")
             }
-            procSystemFunction036 = proc
+            restore := windows.LegoRNGABISetProc(proc)
+            defer restore()
             buf := bytes.Repeat([]byte{0xA5}, 32)
-            err := RtlGenRandom(buf)
+            err := windows.RtlGenRandom(buf)
             reproduced := mode == "baseline" && !tc.success && tc.raw != 0
             wantError := !tc.success && !reproduced
             if (err != nil) != wantError {

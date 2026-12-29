@@ -89,8 +89,10 @@ jobs:
           "wrapper_source_sha256=$((Get-FileHash -LiteralPath $wrapper -Algorithm SHA256).Hash)" >> "$env:RNG_REPORTS/identity.txt"
           $original | Set-Content "$env:RNG_REPORTS/wrapper-before.txt"
           $test = Join-Path $pkg 'lego_rng_abi_diagnostic_test.go'
-          if (Test-Path -LiteralPath $test) { throw 'Test path already exists' }
+          $export = Join-Path $pkg 'lego_rng_abi_export_test.go'
+          if ((Test-Path -LiteralPath $test) -or (Test-Path -LiteralPath $export)) { throw 'Test path already exists' }
           Copy-Item .github/scripts/lego-rng-abi/rng-abi-test.go $test
+          Copy-Item .github/scripts/lego-rng-abi/rng-abi-export.go $export
           $env:LEGO_RNG_MODE = 'baseline'
           & $go test -count=1 -run '^TestLegoRNGABI$' -v internal/syscall/windows 2>&1 | Tee-Object -FilePath "$env:RNG_REPORTS/baseline.txt"
           if ($LASTEXITCODE -ne 0) { throw 'Baseline harness did not establish all expected controls' }
