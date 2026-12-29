@@ -1,0 +1,116 @@
+name: Diagnostic Go Legacy RNG ABI (Windows x64)
+
+on:
+  push:
+    branches: [win2008r2]
+    paths:
+      - '.github/workflows/diagnostic-rng-abi.yml'
+      - '.github/scripts/lego-rng-abi/**'
+
+permissions:
+  contents: read
+
+env:
+  GO_LEGACY_RELEASE: "v1.27.5-1"
+  GO_LEGACY_SHA256: "41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2"
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+
+jobs:
+  diagnose:
+    if: github.repository == 'syncguy/lego'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch exact SDK and verify SHA-256
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'lego-rng-abi'
+          $reports = (New-Item -ItemType Directory -Path "$work/reports" -Force).FullName
+          "RNG_WORK=$work" >> $env:GITHUB_ENV
+          "RNG_REPORTS=$reports" >> $env:GITHUB_ENV
+          $release = $env:GO_LEGACY_RELEASE
+          $asset = "go-legacy-win7-$($release.Substring(1)).windows_amd64.zip"
+          $archive = Join-Path $work $asset
+          Invoke-WebRequest -Uri "https://github.com/thongtech/go-legacy-win7/releases/download/$release/$asset" -OutFile $archive -MaximumRetryCount 2
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -cne $env:GO_LEGACY_SHA256) { throw "SDK SHA-256 mismatch: $digest" }
+          Expand-Archive -LiteralPath $archive -DestinationPath "$work/sdk"
+          $root = Join-Path $work 'sdk/go-legacy-win7'
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          @("source=$env:GITHUB_SHA","sdk=$release","sdk_sha256=$digest","os=$([System.Environment]::OSVersion.Version)","run=$env:GITHUB_RUN_ID","attempt=$env:GITHUB_RUN_ATTEMPT") | Set-Content "$reports/identity.txt"
+
+      - name: Compile deterministic test DLL
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual C++ x64 toolset unavailable' }
+          $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw 'vcvars64.bat missing' }
+          Copy-Item .github/scripts/lego-rng-abi/rng-shim.c "$env:RNG_WORK/rng-shim.c"
+          @('@echo off', ('call "' + $vcvars + '"'), 'if errorlevel 1 exit /b 1', 'cl.exe /nologo /W4 /WX /O2 /LD rng-shim.c /link /OUT:rng-shim.dll', 'if errorlevel 1 exit /b 1') | Set-Content "$env:RNG_WORK/compile.cmd" -Encoding ascii
+          Push-Location $env:RNG_WORK
+          try {
+            & cmd.exe /d /c compile.cmd
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath 'rng-shim.dll')) { throw 'shim compilation failed' }
+          } finally { Pop-Location }
+          $dll = Join-Path $env:RNG_WORK 'rng-shim.dll'
+          "LEGO_RNG_SHIM=$dll" >> $env:GITHUB_ENV
+          "shim_sha256=$((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash)" >> "$env:RNG_REPORTS/identity.txt"
+
+      - name: Test actual pinned SDK wrapper (baseline and temporary correction)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $go = Join-Path $env:GOROOT 'bin/go.exe'
+          $env:GOCACHE = Join-Path $env:RNG_WORK 'cache'
+          $info = & $go env -json GOVERSION GOROOT GOARCH GOOS CGO_ENABLED GOTOOLCHAIN | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $info.GOVERSION -cne "go$env:GO_VERSION" -or $info.GOARCH -cne 'amd64' -or $info.GOOS -cne 'windows' -or $info.CGO_ENABLED -cne '0' -or $info.GOTOOLCHAIN -cne 'local' -or $info.GOROOT -ne $env:GOROOT) { throw 'Unexpected Go settings' }
+          & $go version
+          $pkg = Join-Path $env:GOROOT 'src/internal/syscall/windows'
+          $wrapper = Join-Path $pkg 'zsyscall_windows.go'
+          $raw = [IO.File]::ReadAllText($wrapper)
+          $pattern = '(?ms)^func RtlGenRandom\(buf \[\]byte\) \(err error\) \{.*?^\}'
+          $matchesFound = [regex]::Matches($raw, $pattern)
+          if ($matchesFound.Count -ne 1) { throw 'Expected one exact RtlGenRandom wrapper in SDK' }
+          $original = $matchesFound[0].Value
+          if ([regex]::Matches($original, 'if r1 == 0 \{').Count -ne 1) { throw 'Cannot locate original full-register check' }
+          "wrapper_source_sha256=$((Get-FileHash -LiteralPath $wrapper -Algorithm SHA256).Hash)" >> "$env:RNG_REPORTS/identity.txt"
+          $original | Set-Content "$env:RNG_REPORTS/wrapper-before.txt"
+          $test = Join-Path $pkg 'lego_rng_abi_diagnostic_test.go'
+          if (Test-Path -LiteralPath $test) { throw 'Test path already exists' }
+          Copy-Item .github/scripts/lego-rng-abi/rng-abi-test.go $test
+          $env:LEGO_RNG_MODE = 'baseline'
+          & $go test -count=1 -run '^TestLegoRNGABI$' -v internal/syscall/windows 2>&1 | Tee-Object -FilePath "$env:RNG_REPORTS/baseline.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline harness did not establish all expected controls' }
+          if (@(Select-String -Path "$env:RNG_REPORTS/baseline.txt" -Pattern 'BUG_REPRODUCED mode=baseline').Count -ne 2 -or @(Select-String -Path "$env:RNG_REPORTS/baseline.txt" -Pattern 'CONTROL_PASS mode=baseline').Count -ne 4) { throw 'Unexpected baseline scenario count' }
+          $candidate = $original.Replace('if r1 == 0 {', 'if r1&0xff == 0 {')
+          if ($candidate -eq $original) { throw 'Candidate unchanged' }
+          $changed = $raw.Substring(0,$matchesFound[0].Index) + $candidate + $raw.Substring($matchesFound[0].Index + $original.Length)
+          [IO.File]::WriteAllText($wrapper, $changed, [Text.UTF8Encoding]::new($false))
+          $candidate | Set-Content "$env:RNG_REPORTS/wrapper-after.txt"
+          "candidate_source_sha256=$((Get-FileHash -LiteralPath $wrapper -Algorithm SHA256).Hash)" >> "$env:RNG_REPORTS/identity.txt"
+          $env:LEGO_RNG_MODE = 'candidate'
+          & $go test -count=1 -run '^TestLegoRNGABI$' -v internal/syscall/windows 2>&1 | Tee-Object -FilePath "$env:RNG_REPORTS/candidate.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate failed one or more controls' }
+          if (@(Select-String -Path "$env:RNG_REPORTS/candidate.txt" -Pattern 'CONTROL_PASS mode=candidate').Count -ne 6 -or @(Select-String -Path "$env:RNG_REPORTS/candidate.txt" -Pattern 'BUG_REPRODUCED').Count -ne 0) { throw 'Unexpected candidate scenario count' }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Unexpected checkout change' }
+          'PASS: diagnostic reproduced false success on synthetic high-bit FALSE in pinned SDK; temporary candidate rejected it. No SDK distribution, real randomness, NT 6.1 runtime or production tested.' | Tee-Object -FilePath "$env:RNG_REPORTS/result.txt" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload diagnostic evidence only
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lego-rng-abi-diagnostic
+          path: ${{ runner.temp }}/lego-rng-abi/reports/*.txt
+          if-no-files-found: error

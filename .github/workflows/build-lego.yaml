@@ -3,6 +3,9 @@ name: Build lego for Windows x64
 on:
   push:
     branches: [win2008r2]
+    paths-ignore:
+      - '.github/workflows/diagnostic-rng-abi.yml'
+      - '.github/scripts/lego-rng-abi/**'
 
 permissions:
   contents: read
@@ -20,7 +23,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'syncguy/lego'
+    if: github.repository == 'syncguy/lego' && !contains(github.event.head_commit.message, '[rng-abi-only]')
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
