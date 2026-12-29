@@ -1,0 +1,110 @@
+name: Build lego for Windows x64
+
+on:
+  push:
+    branches: [win2008r2]
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27.5"
+  GO_LEGACY_RELEASE: "v1.27.5-1"
+  GO_LEGACY_SHA256: "41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+
+jobs:
+  build:
+    if: github.repository == 'syncguy/lego'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify and install Go Legacy
+        run: |
+          $release = $env:GO_LEGACY_RELEASE
+          $asset = "go-legacy-win7-$($release.Substring(1)).windows_amd64.zip"
+          $url = "https://github.com/thongtech/go-legacy-win7/releases/download/$release/$asset"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -cne $env:GO_LEGACY_SHA256) { throw "SDK SHA256 mismatch: $digest" }
+          Write-Host "Verified $asset SHA256 $digest"
+          $install = Join-Path $env:RUNNER_TEMP 'sdk'
+          Expand-Archive -LiteralPath $archive -DestinationPath $install
+          $root = Join-Path $install 'go-legacy-win7'
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+
+      - name: Build and check ACME-DNS and full variants
+        id: compare
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Assert-CleanCheckout {
+            if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Wrong checkout' }
+            if (git status --porcelain --untracked-files=all) { throw 'Working tree changed' }
+          }
+          Assert-CleanCheckout
+          $go = Join-Path $env:GOROOT 'bin\go.exe'
+          if ((Get-Command go.exe).Source -ne $go) { throw 'Wrong go.exe on PATH' }
+          $info = & $go env -json GOVERSION GOROOT GOTOOLCHAIN GOOS GOARCH CGO_ENABLED | ConvertFrom-Json
+          if ($info.GOVERSION -cne "go$env:GO_VERSION" -or $info.GOROOT -ne $env:GOROOT -or
+              $info.GOTOOLCHAIN -cne 'local' -or $info.GOOS -cne 'windows' -or
+              $info.GOARCH -cne 'amd64' -or $info.CGO_ENABLED -ne '0') { throw 'Unexpected Go settings' }
+          & $go version
+          $work = Join-Path $env:RUNNER_TEMP 'lego-build'
+          $reports = (New-Item -ItemType Directory -Path "$work/reports" -Force).FullName
+          @("source=$env:GITHUB_SHA", "sdk=$env:GO_LEGACY_RELEASE", "sdk_sha256=$env:GO_LEGACY_SHA256",
+            "run=$env:GITHUB_RUN_ID", "attempt=$env:GITHUB_RUN_ATTEMPT", "runner=$env:ImageVersion") |
+            Set-Content "$reports/build.txt"
+
+          # Match Makefile build_dnslight and build. Keep all outputs outside the checkout.
+          $dce = Select-String -Path Makefile -Pattern '^DCE_BUILD_TAGS := ([a-z0-9_,]+)$'
+          if (@($dce).Count -ne 1) { throw 'Check DCE_BUILD_TAGS in Makefile' }
+          $baseTags = $dce.Matches[0].Groups[1].Value
+          $ldflags = "-s -w -X main.version=$env:GITHUB_SHA"
+          foreach ($kind in 'acmedns', 'full') {
+            $tags = if ($kind -eq 'acmedns') { "$baseTags,lego_dnslight,lego_dns_acmedns" } else { $baseTags }
+            $dir = (New-Item -ItemType Directory -Path "$work/$kind").FullName
+            $exe = Join-Path $dir 'lego.exe'
+            Assert-CleanCheckout
+            $flags = @('-mod=readonly', '-buildvcs=true', '-trimpath', "-tags=$tags", "-ldflags=$ldflags")
+            Write-Host "Building $kind with $flags"
+            "$kind $flags" >> "$reports/build.txt"
+            & $go build @flags -o $exe .
+            & $go version -m $exe | ForEach-Object { $_.Replace($exe, 'lego.exe') } |
+              Set-Content "$reports/$kind-modules.txt"
+            & $go run -mod=readonly -trimpath "-tags=$tags" ./.github/scripts/check-lego.go $kind $tags $work
+            Assert-CleanCheckout
+            Get-Content "$reports/$kind-summary.txt" >> $env:GITHUB_STEP_SUMMARY
+            if ($kind -eq 'acmedns') { "light_ok=true" >> $env:GITHUB_OUTPUT }
+          }
+
+      - name: Upload only the ACME-DNS package
+        if: "!cancelled() && steps.compare.outputs.light_ok == 'true'"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/lego-build/lego-windows-amd64-acmedns-*.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload build metadata and comparison
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lego-build-reports
+          path: ${{ runner.temp }}/lego-build/reports/*.txt
+          if-no-files-found: error
