@@ -1,0 +1,204 @@
+name: Laboratory v4 migration and ACME-DNS reuse (offline)
+on:
+  push:
+    branches: [win2008r2]
+    paths: ['.github/workflows/lab-migration.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+jobs:
+  lab:
+    if: github.repository == 'syncguy/lego' && github.ref == 'refs/heads/win2008r2'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact cross-repository internal artifact through GitHub Actions authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'lego-migration-lab'
+          New-Item -ItemType Directory -Path "$work/reports" -Force | Out-Null
+          $uri='https://api.github.com/repos/syncguy/go-legacy-winxp/actions/artifacts/18171692250'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+            $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+            if ($meta.id -ne 18171692250 -or $meta.workflow_run.id -ne 52586120779 -or $meta.workflow_run.head_sha -cne '81a450065cee6ad23d4da4ab92b58b16456f9bf2' -or $meta.expired -or $meta.digest -cne 'sha256:89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Artifact identity mismatch' }
+            $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/artifact-metadata.json"
+            # PowerShell strips Authorization across the GitHub storage redirect by default.
+            Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/sdk-artifact.zip" -MaximumRedirection 5
+          } catch {
+            $status=$_.Exception.Response.StatusCode
+            "Cross-repository artifact access failed; HTTP status=$status; exception=$($_.Exception.GetType().Name)" | Set-Content "$work/reports/artifact-access.txt"
+            Get-Content "$work/reports/artifact-access.txt"
+            throw 'Cannot retrieve pinned internal artifact with this job token. No fallback or release is permitted.'
+          }
+          if ((Get-FileHash "$work/sdk-artifact.zip" -Algorithm SHA256).Hash -ne '89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Outer artifact SHA256 mismatch' }
+          Expand-Archive "$work/sdk-artifact.zip" "$work/sdk-artifact"
+          $inner="$work/sdk-artifact/go-legacy-win7-rng-abi.windows_amd64.zip"
+          if ((Get-FileHash $inner -Algorithm SHA256).Hash -ne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9') { throw 'Inner SDK SHA256 mismatch' }
+          $id=Get-Content "$work/sdk-artifact/candidate-identity.json" -Raw | ConvertFrom-Json
+          $proof=Get-Content "$work/sdk-artifact/archive-repair.json" -Raw | ConvertFrom-Json
+          if ($id.source -cne '047f46270eae4fcb27368ec9e45466c5f1045910' -or $id.src_tree -cne '13d8d9905acc485962964bbc2d66b11a50f8d017' -or $id.status -cne 'NOT_QUALIFIED' -or $id.sdk_zip_sha256 -cne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9' -or $proof.unchanged_entries -ne 15707 -or $proof.crc -cne 'PASS') { throw 'SDK identity or repair proof mismatch' }
+          $id | ConvertTo-Json | Set-Content "$work/reports/sdk-identity.json"
+          $proof | ConvertTo-Json | Set-Content "$work/reports/sdk-repair.json"
+          & python -m zipfile -t $inner
+          if ($LASTEXITCODE -ne 0) { throw 'SDK CRC check failed' }
+          Expand-Archive $inner "$work/sdk"
+          $root=Join-Path $work 'sdk/go-legacy-win7'
+          $go=Join-Path $root 'bin/go.exe'
+          if ((Get-FileHash $go -Algorithm SHA256).Hash -ne '0da28031383aa185b98abd4c221393a50268a16a861dc70e94c96e2b07ada023' -or (Get-FileHash "$root/go.env" -Algorithm SHA256).Hash -ne '98fcab78e155e9fa0c36b18874add30724d04c2452078117c78618107ebfbc9e' -or (Get-FileHash "$root/src/internal/syscall/windows/zsyscall_windows.go" -Algorithm SHA256).Hash -ne 'c0dd3c4eafaa31ded911e39793731179b888f2a106df618cb2fe266de6a40947') { throw 'Extracted SDK files mismatch' }
+          $env:GOROOT=$root
+          Remove-Item Env:GOPROXY,Env:GOSUMDB -ErrorAction SilentlyContinue
+          $defaults=(& $go env -json GOVERSION GOROOT GOTOOLCHAIN CGO_ENABLED GOOS GOARCH GOPROXY GOSUMDB GOEXE) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $defaults.GOVERSION -cne 'go1.27.5' -or $defaults.GOROOT -ne $root -or $defaults.GOTOOLCHAIN -cne 'local' -or $defaults.CGO_ENABLED -cne '0' -or $defaults.GOOS -cne 'windows' -or $defaults.GOARCH -cne 'amd64' -or $defaults.GOPROXY -cne 'https://proxy.golang.org,direct' -or $defaults.GOSUMDB -cne 'sum.golang.org' -or $defaults.GOEXE -cne '.exe') { throw 'Wrong extracted SDK environment' }
+          $defaults | ConvertTo-Json | Tee-Object "$work/reports/sdk-env.json"
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Retrieve already accepted laboratory build 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'lego-migration-lab'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          $uri='https://api.github.com/repos/syncguy/lego/actions/artifacts/18176089657'
+          $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+          if ($meta.id -ne 18176089657 -or $meta.workflow_run.id -ne 52596223911 -or $meta.workflow_run.head_sha -cne 'c68028f57f7e82b10f8d4f997fa1ee148adcf1d9' -or $meta.expired -or $meta.digest -cne 'sha256:c37cfcff1e54671131773510059d7f584013e52fab6e7a3b1b53aa105c3aa645') { throw 'Lab 2 identity mismatch' }
+          $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/lego-artifact.json"
+          Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/lego.zip" -MaximumRedirection 5
+          if ((Get-FileHash "$work/lego.zip" -Algorithm SHA256).Hash -ne 'c37cfcff1e54671131773510059d7f584013e52fab6e7a3b1b53aa105c3aa645') { throw 'Lab 2 ZIP mismatch' }
+          Expand-Archive "$work/lego.zip" "$work/lego"
+          if ((Get-FileHash "$work/lego/lego.exe" -Algorithm SHA256).Hash -ne '85b92d8fa8bdc0d35c3527ae668c847765bd0cc83ee4199b8619a542db685849') { throw 'Lab 2 executable mismatch' }
+      - name: Run bounded synthetic migration and loopback tests
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'lego-migration-lab'
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity mismatch' }
+          $changed=@(git diff --name-only 8b3834ce3475b42abc7f60ecb42b96cccbc7880b HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/lab-migration.yml') { throw 'Unexpected changes since accepted keyprobe' }
+          $product=@(git diff --name-only c68028f57f7e82b10f8d4f997fa1ee148adcf1d9 HEAD -- . ':(exclude).github/**')
+          if ($product.Count) { throw 'Product tree changed' }
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go) { throw 'Wrong SDK' }
+          @("source=$env:GITHUB_SHA","baseline=c68028f57f7e82b10f8d4f997fa1ee148adcf1d9","sdk=NOT_QUALIFIED artifact 18171692250","lego=artifact 18176089657","run=$env:GITHUB_RUN_ID") | Set-Content "$work/reports/build.txt"
+          @'
+          package main
+          import (
+           "bytes"; "context"; "crypto/ecdsa"; "crypto/elliptic"; "crypto/rand"; "crypto/sha256"; "crypto/x509"; "crypto/x509/pkix"; "encoding/json"; "encoding/pem"; "fmt"; "math/big"; "net/http"; "net/http/httptest"; "os"; "os/exec"; "path/filepath"; "reflect"; "strings"; "sync/atomic"; "time"
+           "github.com/go-acme/lego/v5/providers/dns/acmedns"
+           "github.com/go-acme/lego/v5/lego"
+           "github.com/nrdcg/goacmedns"
+          )
+          func ck(ok bool,msg string){if !ok{panic(msg)};fmt.Println("PASS "+msg)}
+          func must(e error){if e!=nil{panic(e)}}
+          func write(p string,b []byte){must(os.MkdirAll(filepath.Dir(p),0700));must(os.WriteFile(p,b,0600))}
+          func read(p string) []byte{b,e:=os.ReadFile(p);must(e);return b}
+          func js(p string,v any){b,e:=json.MarshalIndent(v,""," ");must(e);write(p,b)}
+          func obj(p string)map[string]any{m:=map[string]any{};must(json.Unmarshal(read(p),&m));return m}
+          func snapshot(root string) map[string][32]byte{
+           m:=map[string][32]byte{};must(filepath.WalkDir(root,func(p string,d os.DirEntry,e error)error{if e!=nil{return e};if !d.IsDir(){n,e:=filepath.Rel(root,p);if e!=nil{return e};m[n]=sha256.Sum256(read(p))};return nil}));return m
+          }
+          func cp(src,dst string){must(filepath.WalkDir(src,func(p string,d os.DirEntry,e error)error{if e!=nil{return e};n,e:=filepath.Rel(src,p);if e!=nil{return e};if d.IsDir(){return os.MkdirAll(filepath.Join(dst,n),0700)};write(filepath.Join(dst,n),read(p));return nil}))}
+          func key() *ecdsa.PrivateKey{k,e:=ecdsa.GenerateKey(elliptic.P384(),rand.Reader);must(e);return k}
+          func pk(k *ecdsa.PrivateKey)[]byte{b,e:=x509.MarshalECPrivateKey(k);must(e);return pem.EncodeToMemory(&pem.Block{Type:"EC PRIVATE KEY",Bytes:b})}
+          const email="lab@example.invalid"
+          const urlAccount="https://ca.invalid/acme/acct/1"
+          func fixture(root string) (string,[][]string){
+           ad:=filepath.Join(root,"accounts","acme-v02.api.letsencrypt.org",email)
+           write(filepath.Join(ad,"keys",email+".key"),pk(key()))
+           js(filepath.Join(ad,"account.json"),map[string]any{"email":email,"registration":map[string]any{"uri":urlAccount,"body":map[string]any{"status":"valid","contact":[]string{"mailto:"+email},"termsOfServiceAgreed":true}}})
+           now:=time.Now();caK:=key();ca:=&x509.Certificate{SerialNumber:big.NewInt(1),Subject:pkix.Name{CommonName:"test CA"},NotBefore:now.Add(-time.Hour),NotAfter:now.AddDate(1,0,0),IsCA:true,BasicConstraintsValid:true,KeyUsage:x509.KeyUsageCertSign}
+           caDER,e:=x509.CreateCertificate(rand.Reader,ca,ca,&caK.PublicKey,caK);must(e);caParsed,e:=x509.ParseCertificate(caDER);must(e);caPEM:=pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:caDER})
+           names:=[][]string{{"simple.invalid"},{"mixed.invalid","b.invalid","www.b.invalid","xn--e1afmkfd.invalid","c.invalid","d.invalid","*.mixed.invalid","*.xn--e1afmkfd.invalid","*.c.invalid","*.cdn.c.invalid","*.d.invalid"}}
+           for i,ns:=range names{
+           k:=key();leaf:=&x509.Certificate{SerialNumber:big.NewInt(int64(i+2)),Subject:pkix.Name{CommonName:ns[0]},DNSNames:ns,NotBefore:now.Add(-time.Hour),NotAfter:now.AddDate(0,3,0),KeyUsage:x509.KeyUsageDigitalSignature}
+           der,e:=x509.CreateCertificate(rand.Reader,leaf,caParsed,&k.PublicKey,caK);must(e)
+           b:=filepath.Join(root,"certificates",ns[0]);write(b+".crt",append(pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:der}),caPEM...));write(b+".issuer.crt",caPEM);write(b+".key",pk(k))
+           js(b+".json",map[string]any{"domain":ns[0],"certUrl":"https://ca.invalid/cert/"+ns[0],"certStableUrl":"https://ca.invalid/stable/"+ns[0]})
+           }
+           return ad,names
+          }
+          func migrate(exe,wd,root string)error{ctx,cancel:=context.WithTimeout(context.Background(),30*time.Second);defer cancel();c:=exec.CommandContext(ctx,exe,"migrate","--path",root);c.Dir=wd;c.Stdin=strings.NewReader("Y\n");out,e:=c.CombinedOutput();fmt.Printf("migrate exit=%v output-bytes=%d\n",e,len(out));if e!=nil && ctx.Err()==nil {fmt.Println("migration diagnostic (synthetic paths only): "+string(out))};if ctx.Err()!=nil{panic("migration timed out")};return e}
+          func migration(exe,w string){
+           source:=filepath.Join(w,"source");target:=filepath.Join(w,"copy");cwd:=filepath.Join(w,"cwd");must(os.MkdirAll(cwd,0700))
+           ad,names:=fixture(source);orig:=snapshot(source);cp(source,target);must(migrate(exe,cwd,target))
+           rel,e:=filepath.Rel(source,ad);must(e);ad2:=filepath.Join(target,rel);a:=obj(filepath.Join(ad2,"account.json"));reg,ok:=a["registration"].(map[string]any)
+           ck(ok&&a["email"]==email&&a["id"]==email&&a["server"]==lego.DirectoryURLLetsEncrypt&&a["keyType"]=="EC384"&&a["origin"]=="migration"&&reg["status"]=="valid"&&reg["accountURL"]==urlAccount,"account identity/CA/status/URL")
+           ck(bytes.Equal(read(filepath.Join(ad,"keys",email+".key")),read(filepath.Join(ad2,email+".key"))),"account private key exact bytes")
+           _,e=os.Stat(filepath.Join(ad2,"keys"));ck(os.IsNotExist(e),"old keys directory removed only on copy")
+           for _,ns:=range names{
+           b:=filepath.Join(target,"certificates",ns[0]);a:=obj(b+".json")
+           arr:=make([]any,len(ns));for i,n:=range ns{arr[i]=n}
+           ck(a["id"]==ns[0]&&reflect.DeepEqual(a["domains"],arr)&&a["keyType"]=="EC384"&&a["origin"]=="migration"&&a["certUrl"]=="https://ca.invalid/cert/"+ns[0]&&a["certStableUrl"]=="https://ca.invalid/stable/"+ns[0],"resource identity/type/URLs/SAN "+ns[0])
+           for _,ext:=range []string{".crt",".issuer.crt",".key"}{ck(bytes.Equal(read(b+ext),read(filepath.Join(source,"certificates",ns[0])+ext)),"unchanged "+ns[0]+ext)}
+           block,_:=pem.Decode(read(b+".crt"));cert,e:=x509.ParseCertificate(block.Bytes);must(e);kb,_:=pem.Decode(read(b+".key"));k,e:=x509.ParseECPrivateKey(kb.Bytes);must(e);ck(k.PublicKey.Equal(cert.PublicKey)&&reflect.DeepEqual(cert.DNSNames,ns),"public key and SAN "+ns[0])
+           }
+           first:=snapshot(target);must(migrate(exe,cwd,target));ck(reflect.DeepEqual(first,snapshot(target)),"second migrate unchanged");ck(reflect.DeepEqual(orig,snapshot(source)),"source copy unchanged")
+           for _,missing:=range []string{filepath.Join(rel,"keys",email+".key"),filepath.Join("certificates","simple.invalid.crt")}{
+           bad:=filepath.Join(w,"bad");must(os.RemoveAll(bad));cp(source,bad);must(os.Remove(filepath.Join(bad,missing)));ck(migrate(exe,cwd,bad)!=nil,"native migrate rejects missing "+filepath.Ext(missing));ck(reflect.DeepEqual(orig,snapshot(source)),"bad copy leaves source unchanged")
+           }
+          }
+          func preflight(p,domain string)bool{
+           b,e:=os.ReadFile(p);if e!=nil{return false};var m map[string]goacmedns.Account;if json.Unmarshal(b,&m)!=nil||m==nil{return false};a,ok:=m[domain];return ok&&a.FullDomain!=""&&a.SubDomain!=""&&a.Username!=""&&a.Password!=""
+          }
+          func dns(w string){
+           must(os.Setenv("LEGO_DISABLE_CNAME_SUPPORT","true"))
+           var updates,regs atomic.Int32;var reject atomic.Bool;var malformed atomic.Bool
+           s:=httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter,r *http.Request){
+            if r.Method!="POST"{malformed.Store(true);rw.WriteHeader(400);return}
+            switch r.URL.Path{
+            case "/update":
+             updates.Add(1);var v struct{SubDomain string `json:"subdomain"`;Txt string `json:"txt"`};if json.NewDecoder(r.Body).Decode(&v)!=nil||v.SubDomain!="sub-lab"||v.Txt==""||r.Header.Get("X-Api-User")!="synthetic-user"||r.Header.Get("X-Api-Key")!="synthetic-password"{malformed.Store(true);rw.WriteHeader(400);return};if reject.Load(){rw.WriteHeader(500);return};rw.WriteHeader(200)
+            case "/register":
+             regs.Add(1);rw.Header().Set("Content-Type","application/json");fmt.Fprint(rw,`{"fulldomain":"new.invalid","subdomain":"sub-new","username":"dummy","password":"dummy"}`)
+            default:malformed.Store(true);rw.WriteHeader(400)
+            }
+           }));defer s.Close()
+           p:=filepath.Join(w,"register");legacy:=map[string]any{"mixed.invalid":map[string]string{"fulldomain":"foo.invalid","subdomain":"sub-lab","username":"synthetic-user","password":"synthetic-password"},"adjacent.invalid":map[string]string{"fulldomain":"adjacent.invalid","subdomain":"adjacent","username":"dummy2","password":"dummy2"}}
+           js(p,legacy);before:=read(p)
+           present:=func(path string)error{cfg:=acmedns.NewDefaultConfig();cfg.APIBase=s.URL;cfg.StoragePath=path;d,e:=acmedns.NewDNSProviderConfig(cfg);if e!=nil{return e};return d.Present(context.Background(),"mixed.invalid","synthetic-token","synthetic-key-auth")}
+           ck(preflight(p,"mixed.invalid"),"legacy JSON (missing server_url) preflight")
+           must(present(p));ck(updates.Load()==1&&regs.Load()==0&&!malformed.Load()&&bytes.Equal(before,read(p)),"existing account exactly one update, no register, file unchanged")
+           reject.Store(true);ck(present(p)!=nil&&updates.Load()==2&&regs.Load()==0&&bytes.Equal(before,read(p)),"failed update propagates, no register or write")
+           for i,data:=range []string{"{broken","null","{}",`{"mixed.invalid":{"fulldomain":"x"}}`}{bad:=filepath.Join(w,fmt.Sprintf("bad-register-%d",i));write(bad,[]byte(data));ck(!preflight(bad,"mixed.invalid")&&updates.Load()==2&&regs.Load()==0,"temporary preflight rejects bad/missing record "+fmt.Sprint(i))}
+           ck(!preflight(filepath.Join(w,"missing-register"),"mixed.invalid"),"temporary preflight rejects missing file")
+           dir:=filepath.Join(w,"register-is-directory");must(os.MkdirAll(dir,0700));ck(!preflight(dir,"mixed.invalid"),"temporary preflight rejects unreadable directory path")
+           ck(present(dir)!=nil&&regs.Load()==1&&updates.Load()==2,"native client registers before failing Save (loopback only)")
+           ck(bytes.Equal(before,read(p))&&!malformed.Load(),"legacy register and adjacent entry unchanged")
+           fmt.Println("LIMITATION: CNAME disabled, no external DNS/CA; preflight is test only; directory read failure, not ACL simulation")
+          }
+          func main(){if len(os.Args)!=3{panic("args")};w,e:=os.MkdirTemp(os.Args[2],"synthetic-");must(e);defer os.RemoveAll(w);migration(os.Args[1],w);dns(w);fmt.Println("LAB PASS")}
+          
+          '@ | Set-Content "$work/migration.go" -Encoding utf8
+          & $go build -mod=readonly -trimpath -o "$work/migration.exe" "$work/migration.go"
+          # No ACME "run" commands or external requests; SDK dependency downloads occurred at build only.
+          & "$work/migration.exe" "$work/lego/lego.exe" "$work" | Tee-Object "$work/reports/results.txt"
+          if ($LASTEXITCODE -ne 0 -or -not (Select-String -Path "$work/reports/results.txt" -Pattern '^LAB PASS$' -Quiet)) { throw 'Lab failed' }
+          if (git status --porcelain --untracked-files=all) { throw 'Checkout mutated' }
+      - name: Upload evidence only (no fixture files)
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lego-migration-evidence
+          path: ${{ runner.temp }}/lego-migration-lab/reports/
+          if-no-files-found: error
