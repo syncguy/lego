@@ -1,0 +1,213 @@
+name: Laboratory offline key probes (not production qualified)
+on:
+  push:
+    branches: [win2008r2]
+    paths: ['.github/workflows/lab-keyprobe.yml']
+permissions:
+  contents: read
+  actions: read
+env:
+  GO_VERSION: "1.27.5"
+  GOTOOLCHAIN: local
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  GOENV: "off"
+  GOWORK: "off"
+jobs:
+  lab:
+    if: github.repository == 'syncguy/lego' && github.ref == 'refs/heads/win2008r2'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Fetch exact cross-repository internal artifact through GitHub Actions authorization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP 'lego-keyprobe-lab'
+          New-Item -ItemType Directory -Path "$work/reports" -Force | Out-Null
+          $uri='https://api.github.com/repos/syncguy/go-legacy-winxp/actions/artifacts/18171692250'
+          $headers=@{Authorization="Bearer $env:GH_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+          try {
+            $meta=Invoke-RestMethod -Uri $uri -Headers $headers
+            if ($meta.id -ne 18171692250 -or $meta.workflow_run.id -ne 52586120779 -or $meta.workflow_run.head_sha -cne '81a450065cee6ad23d4da4ab92b58b16456f9bf2' -or $meta.expired -or $meta.digest -cne 'sha256:89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Artifact identity mismatch' }
+            $meta | ConvertTo-Json -Depth 8 | Set-Content "$work/reports/artifact-metadata.json"
+            # PowerShell strips Authorization across the GitHub storage redirect by default.
+            Invoke-WebRequest -Uri "$uri/zip" -Headers $headers -OutFile "$work/sdk-artifact.zip" -MaximumRedirection 5
+          } catch {
+            $status=$_.Exception.Response.StatusCode
+            "Cross-repository artifact access failed; HTTP status=$status; exception=$($_.Exception.GetType().Name)" | Set-Content "$work/reports/artifact-access.txt"
+            Get-Content "$work/reports/artifact-access.txt"
+            throw 'Cannot retrieve pinned internal artifact with this job token. No fallback or release is permitted.'
+          }
+          if ((Get-FileHash "$work/sdk-artifact.zip" -Algorithm SHA256).Hash -ne '89c9fa4fdd56570cd0310eec1a60327b7ec58bd6240de44d6a32df1f53f61994') { throw 'Outer artifact SHA256 mismatch' }
+          Expand-Archive "$work/sdk-artifact.zip" "$work/sdk-artifact"
+          $inner="$work/sdk-artifact/go-legacy-win7-rng-abi.windows_amd64.zip"
+          if ((Get-FileHash $inner -Algorithm SHA256).Hash -ne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9') { throw 'Inner SDK SHA256 mismatch' }
+          $id=Get-Content "$work/sdk-artifact/candidate-identity.json" -Raw | ConvertFrom-Json
+          $proof=Get-Content "$work/sdk-artifact/archive-repair.json" -Raw | ConvertFrom-Json
+          if ($id.source -cne '047f46270eae4fcb27368ec9e45466c5f1045910' -or $id.src_tree -cne '13d8d9905acc485962964bbc2d66b11a50f8d017' -or $id.status -cne 'NOT_QUALIFIED' -or $id.sdk_zip_sha256 -cne '1699136be6092cdceec10d5dbe9c519169e3287abf7fd43123c456b38cfe4ad9' -or $proof.unchanged_entries -ne 15707 -or $proof.crc -cne 'PASS') { throw 'SDK identity or repair proof mismatch' }
+          $id | ConvertTo-Json | Set-Content "$work/reports/sdk-identity.json"
+          $proof | ConvertTo-Json | Set-Content "$work/reports/sdk-repair.json"
+          & python -m zipfile -t $inner
+          if ($LASTEXITCODE -ne 0) { throw 'SDK CRC check failed' }
+          Expand-Archive $inner "$work/sdk"
+          $root=Join-Path $work 'sdk/go-legacy-win7'
+          $go=Join-Path $root 'bin/go.exe'
+          if ((Get-FileHash $go -Algorithm SHA256).Hash -ne '0da28031383aa185b98abd4c221393a50268a16a861dc70e94c96e2b07ada023' -or (Get-FileHash "$root/go.env" -Algorithm SHA256).Hash -ne '98fcab78e155e9fa0c36b18874add30724d04c2452078117c78618107ebfbc9e' -or (Get-FileHash "$root/src/internal/syscall/windows/zsyscall_windows.go" -Algorithm SHA256).Hash -ne 'c0dd3c4eafaa31ded911e39793731179b888f2a106df618cb2fe266de6a40947') { throw 'Extracted SDK files mismatch' }
+          $env:GOROOT=$root
+          Remove-Item Env:GOPROXY,Env:GOSUMDB -ErrorAction SilentlyContinue
+          $defaults=(& $go env -json GOVERSION GOROOT GOTOOLCHAIN CGO_ENABLED GOOS GOARCH GOPROXY GOSUMDB GOEXE) | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $defaults.GOVERSION -cne 'go1.27.5' -or $defaults.GOROOT -ne $root -or $defaults.GOTOOLCHAIN -cne 'local' -or $defaults.CGO_ENABLED -cne '0' -or $defaults.GOOS -cne 'windows' -or $defaults.GOARCH -cne 'amd64' -or $defaults.GOPROXY -cne 'https://proxy.golang.org,direct' -or $defaults.GOSUMDB -cne 'sum.golang.org' -or $defaults.GOEXE -cne '.exe') { throw 'Wrong extracted SDK environment' }
+          $defaults | ConvertTo-Json | Tee-Object "$work/reports/sdk-env.json"
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compile and verify isolated offline tests
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $work=Join-Path $env:RUNNER_TEMP 'lego-keyprobe-lab'
+          $reports="$work/reports"
+          $dir=(New-Item -ItemType Directory "$work/package" -Force).FullName
+          function Assert-CleanCheckout {
+            if ((git rev-parse HEAD) -cne $env:GITHUB_SHA -or (git status --porcelain --untracked-files=all)) { throw 'Checkout identity or cleanliness mismatch' }
+            $changed=@(git diff --name-only c68028f57f7e82b10f8d4f997fa1ee148adcf1d9 HEAD)
+            if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/lab-keyprobe.yml') { throw 'Unexpected source changes' }
+          }
+          Assert-CleanCheckout
+          $go=Join-Path $env:GOROOT 'bin/go.exe'
+          if ((Get-Command go.exe).Source -ne $go) { throw 'Wrong go.exe on PATH' }
+          @("source=$env:GITHUB_SHA","baseline=c68028f57f7e82b10f8d4f997fa1ee148adcf1d9","sdk=NOT_QUALIFIED artifact 18171692250","run=$env:GITHUB_RUN_ID","runner=$env:ImageVersion") | Set-Content "$reports/build.txt"
+          @'
+          package main
+          
+          import (
+           "bytes"
+           "crypto"
+           "crypto/ecdsa"
+           "crypto/elliptic"
+           "crypto/mldsa"
+           "crypto/rsa"
+           "crypto/x509"
+           "encoding/pem"
+           "fmt"
+           "os"
+           "github.com/go-acme/lego/v5/certcrypto"
+          )
+          
+          func check(alg certcrypto.KeyType, phase string, ok bool) {
+           if !ok { fmt.Printf("%s %s FAIL\n", alg, phase); os.Exit(1) }
+           fmt.Printf("%s %s PASS\n", alg, phase)
+          }
+          func correct(alg certcrypto.KeyType, key crypto.Signer) bool {
+           actual, err := certcrypto.GetKeyType(key)
+           if err != nil || actual != alg { return false }
+           switch k := key.(type) {
+           case *rsa.PrivateKey:
+            return alg == certcrypto.RSA3072 && k.N.BitLen() == 3072 && k.Validate() == nil
+           case *ecdsa.PrivateKey:
+            return alg == certcrypto.EC384 && k.Curve == elliptic.P384()
+           case *mldsa.PrivateKey:
+            return alg == certcrypto.MLDSA44 && k.PublicKey().Parameters() == mldsa.MLDSA44()
+           }
+           return false
+          }
+          func equal(a,b crypto.PublicKey) bool {
+           x,e := x509.MarshalPKIXPublicKey(a)
+           y,f := x509.MarshalPKIXPublicKey(b)
+           return e == nil && f == nil && bytes.Equal(x,y)
+          }
+          func probe(alg certcrypto.KeyType) {
+           key,err := certcrypto.GeneratePrivateKey(alg)
+           check(alg,"GENERATE",err == nil && key != nil && correct(alg,key))
+           data := certcrypto.PEMEncode(key)
+           block,rest := pem.Decode(data)
+           check(alg,"PKCS8",block != nil && block.Type == "PRIVATE KEY" && len(block.Bytes)>0 && len(rest)==0 && len(block.Headers)==0)
+           parsed,err := certcrypto.ParsePEMPrivateKey(data)
+           check(alg,"ROUNDTRIP",err == nil && parsed != nil && correct(alg,parsed) && equal(key.Public(),parsed.Public()))
+           const name="keyprobe.invalid"
+           der,err := certcrypto.CreateCSR(parsed,certcrypto.CSROptions{Domain:name,SAN:[]string{name}})
+           check(alg,"CSR_CREATE",err == nil && len(der)>0)
+           csr,err := x509.ParseCertificateRequest(der)
+           check(alg,"CSR_PARSE",err == nil && csr != nil && csr.Subject.CommonName == name && len(csr.DNSNames)==1 && csr.DNSNames[0]==name && equal(parsed.Public(),csr.PublicKey))
+           check(alg,"CSR_SIGNATURE",csr.CheckSignature()==nil)
+          }
+          func main() {
+           if len(os.Args)!=1 { os.Exit(2) }
+           for _,alg := range []certcrypto.KeyType{certcrypto.RSA3072,certcrypto.EC384,certcrypto.MLDSA44} { probe(alg) }
+           fmt.Println("KEYPROBE 18/18 PASS")
+          }
+          '@ | Set-Content "$work/keyprobe.go" -Encoding utf8
+          & $go build -mod=readonly -buildvcs=true -trimpath -o "$dir/lego-keyprobe.exe" "$work/keyprobe.go"
+          & $go test -c -trimpath -o "$dir/sysrand.test.exe" crypto/internal/sysrand
+          Assert-CleanCheckout
+          foreach ($name in 'lego-keyprobe.exe','sysrand.test.exe') {
+            $exe="$dir/$name"
+            $raw=[IO.File]::ReadAllBytes($exe)
+            $pe=[BitConverter]::ToInt32($raw,0x3c)
+            if ([BitConverter]::ToUInt32($raw,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($raw,$pe+4) -ne 0x8664 -or [BitConverter]::ToUInt16($raw,$pe+24) -ne 0x20b -or [BitConverter]::ToUInt16($raw,$pe+64) -ne 6 -or [BitConverter]::ToUInt16($raw,$pe+66) -ne 1 -or [BitConverter]::ToUInt16($raw,$pe+72) -ne 6 -or [BitConverter]::ToUInt16($raw,$pe+74) -ne 1) { throw "Unexpected PE x64/6.1 header: $name" }
+            "$name PE32+ AMD64 OS=6.1 subsystem=6.1 SHA256=$((Get-FileHash $exe -Algorithm SHA256).Hash)" | Tee-Object -Append "$reports/pe.txt"
+            $info=@(& $go version -m $exe)
+            $info | Set-Content "$reports/$name-buildinfo.txt"
+            if ($info[0] -notmatch 'go1\.27\.5$' -or -not ($info -match 'CGO_ENABLED=0') -or -not ($info -match 'GOARCH=amd64') -or -not ($info -match 'GOOS=windows')) { throw "Unexpected Go buildinfo: $name" }
+          }
+          $run=(New-Item -ItemType Directory "$work/empty-run" -Force).FullName
+          Push-Location $run
+          try {
+            Remove-Item Env:GO_TEST_READ_ERROR -ErrorAction SilentlyContinue
+            $output=@(& "$dir/lego-keyprobe.exe")
+            $output | Tee-Object "$reports/keyprobe.txt"
+            $expected=@(foreach ($alg in 'RSA3072','EC384','MLDSA44') { foreach ($phase in 'GENERATE','PKCS8','ROUNDTRIP','CSR_CREATE','CSR_PARSE','CSR_SIGNATURE') { "$alg $phase PASS" } }) + @('KEYPROBE 18/18 PASS')
+            if (($output -join "`n") -cne ($expected -join "`n")) { throw 'Unexpected key probe results' }
+            $test=@(& "$dir/sysrand.test.exe" '-test.run=^TestReadError$' '-test.v' '-test.count=1' '-test.timeout=2m')
+            $test | Tee-Object "$reports/sysrand.txt"
+            if (-not ($test -match '^=== RUN\s+TestReadError$') -or -not ($test -match '^--- PASS: TestReadError \(') -or -not ($test -cmatch '^PASS$') -or ($test -match '^--- (SKIP|FAIL):')) { throw 'TestReadError did not prove parent PASS' }
+            if (@(Get-ChildItem -Force $run).Count) { throw 'Unexpected files in test working directory' }
+          } finally { Pop-Location }
+          @'
+          LABORATORY ONLY - NOT PRODUCTION
+          Run in a fresh empty directory on Windows Server 2008 R2 SP1 x64.
+          Verify SHA-256 of both executables against the published report before running.
+          Do not run if a hash differs. No production files or credentials are required.
+          CMD commands:
+            lego-keyprobe.exe
+            set GO_TEST_READ_ERROR=
+            sysrand.test.exe "-test.run=^TestReadError$" -test.v -test.count=1 -test.timeout=2m
+          For CMD use the quoted argument "-test.run=^TestReadError$" (literal caret).
+          Expected: RSA3072, EC384 and MLDSA44 each have six phase PASS lines;
+          KEYPROBE 18/18 PASS; TestReadError parent PASS and final PASS.
+          Stop on mismatch, any FAIL/SKIP or unexpected output; record only test output.
+          The negative test deliberately injects synthetic read failure in a subprocess.
+          This does not reproduce physical Windows RNG rejection or test every algorithm
+          with a failing RNG. No ACME/DNS, no key files, no CSR bytes printed.
+          SDK full qualification and production use remain STOP.
+          '@ | Set-Content "$dir/README.txt" -Encoding utf8
+          $lab="$work/lego-keyprobe-NT61-LAB-$($env:GITHUB_SHA.Substring(0,12)).zip"
+          Compress-Archive -Path "$dir/*" -DestinationPath $lab
+          & python -m zipfile -t $lab
+          (Get-FileHash $lab -Algorithm SHA256) | Format-List | Out-File "$reports/lab-zip-sha256.txt"
+          Assert-CleanCheckout
+          'Hosted Windows only: keyprobe 18/18 and synthetic TestReadError PASS. Physical NT6.1 NOT TESTED.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload only validated laboratory package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/lego-keyprobe-lab/lego-keyprobe-NT61-LAB-*.zip
+          archive: false
+          if-no-files-found: error
+      - name: Upload evidence
+        if: '!cancelled()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lego-keyprobe-evidence
+          path: ${{ runner.temp }}/lego-keyprobe-lab/reports/
+          if-no-files-found: warn
